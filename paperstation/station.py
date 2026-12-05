@@ -98,6 +98,17 @@ class StationCore:
         self.reversal_by_serial: Dict[str, str] = {}
         self.pending_reversals: Dict[str, str] = {}
         self.bank_txns: Dict[str, object] = {}
+        # sludge sealing / re-bag / outbound custody / follow-up quarantine
+        # (records are defined in paperstation.sludge and driven by SludgeLedger)
+        self.sludge_bags: Dict[str, object] = {}          # bag_no -> SludgeBag
+        self.rebag_events: Dict[str, object] = {}         # rebag id -> RebagEvent
+        self.shipments: Dict[str, object] = {}            # shipment id -> Shipment
+        self.custody_events: Dict[int, object] = {}       # seq -> CustodyEvent
+        self.bag_events: Dict[str, List[int]] = {}        # bag_no -> custody event seqs
+        self.sludge_batches: Dict[str, object] = {}       # handover/return batch id
+        self.reports: Dict[str, object] = {}              # report id -> QuarantineReport
+        self.report_by_lab_no: Dict[str, str] = {}
+        self.isolation_receipts: Dict[tuple, object] = {}  # (report_id, bag_no) -> IsolationReceipt
         self._payment_seq = 0
         self._counters: Dict[str, int] = {}
         self._slot_seq: Dict[str, int] = {sid: 0 for sid in self.slots}

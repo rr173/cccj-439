@@ -16,6 +16,7 @@ from .station import (
     StationCore, add_alloc, alloc_total, copy_alloc, fingerprint_of,
 )
 from .finance import FinanceLedger
+from .sludge import SludgeLedger
 from .rational import QuantityError, parse_quantity
 
 ZERO = Fraction(0)
@@ -33,7 +34,7 @@ def _entry_cycles_by_month(core, month: str) -> List[Cycle]:
     return [c for c in core.cycles.values() if c.month == month]
 
 
-class Station(StationCore, FinanceLedger):
+class Station(StationCore, FinanceLedger, SludgeLedger):
     # ------------------------------------------------------------------
     # view helpers
     # ------------------------------------------------------------------

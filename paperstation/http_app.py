@@ -249,6 +249,181 @@ class Api:
             lambda b, q, m: self.station.account_view(m.group(1)),
             write=False,
         )
+        # ------------------------------------------------------------------
+        # sludge: bag sealing, re-bagging, outbound custody, follow-up
+        # quarantine (追封) reports and closure
+        # ------------------------------------------------------------------
+        self._add(
+            "POST", r"/sludge/bags$", lambda b, q, m: self.station.seal_sludge_bag(b)
+        )
+        self._add(
+            "GET",
+            r"/sludge/bags$",
+            lambda b, q, m: self.station.list_sludge_bags(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/sludge/bags/([^/]+)$",
+            lambda b, q, m: self.station.get_sludge_bag(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "POST", r"/sludge/rebags$", lambda b, q, m: self.station.register_rebag(b)
+        )
+        self._add(
+            "GET",
+            r"/sludge/rebags$",
+            lambda b, q, m: self.station.list_rebags(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/sludge/rebags/([^/]+)$",
+            lambda b, q, m: self.station.get_rebag(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "POST", r"/sludge/shipments$", lambda b, q, m: self.station.create_shipment(b)
+        )
+        self._add(
+            "GET",
+            r"/sludge/shipments$",
+            lambda b, q, m: self.station.list_shipments(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/sludge/shipments/([^/]+)$",
+            lambda b, q, m: self.station.get_shipment(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "POST",
+            r"/sludge/shipments/([^/]+)/handover$",
+            lambda b, q, m: self.station.register_handover(m.group(1), b),
+        )
+        self._add(
+            "POST",
+            r"/sludge/shipments/([^/]+)/return$",
+            lambda b, q, m: self.station.confirm_return(m.group(1), b),
+        )
+        self._add(
+            "POST", r"/sludge/reports$", lambda b, q, m: self.station.register_report(b)
+        )
+        self._add(
+            "GET",
+            r"/sludge/reports$",
+            lambda b, q, m: self.station.list_reports(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/sludge/reports/([^/]+)$",
+            lambda b, q, m: self.station.get_report(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "POST",
+            r"/sludge/reports/([^/]+)/isolation-receipts$",
+            lambda b, q, m: self.station.register_isolation_receipts(m.group(1), b),
+        )
+        self._add(
+            "POST",
+            r"/sludge/reports/([^/]+)/complete$",
+            lambda b, q, m: self.station.complete_report(m.group(1), b),
+        )
+        self._add(
+            "GET",
+            r"/sludge/trace$",
+            lambda b, q, m: self.station.trace_source(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/sludge/overview$",
+            lambda b, q, m: self.station.sludge_overview(),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/sludge$",
+            lambda b, q, m: self.station.sludge_overview(),
+            write=False,
+        )
+        # action-oriented aliases for the same operations (top-level handover
+        # and return take shipment_id in the body)
+        self._add(
+            "POST", r"/sludge/seal$", lambda b, q, m: self.station.seal_sludge_bag(b)
+        )
+        self._add(
+            "POST", r"/sludge/rebag$", lambda b, q, m: self.station.register_rebag(b)
+        )
+        self._add(
+            "POST", r"/sludge/loading$", lambda b, q, m: self.station.create_shipment(b)
+        )
+        self._add(
+            "POST", r"/sludge/load$", lambda b, q, m: self.station.create_shipment(b)
+        )
+        self._add(
+            "POST",
+            r"/sludge/handover$",
+            lambda b, q, m: self.station.register_handover(None, b),
+        )
+        self._add(
+            "POST",
+            r"/sludge/return$",
+            lambda b, q, m: self.station.confirm_return(None, b),
+        )
+        self._add(
+            "POST",
+            r"/sludge/quarantine/reports$",
+            lambda b, q, m: self.station.register_report(b),
+        )
+        self._add(
+            "GET",
+            r"/sludge/quarantine/reports$",
+            lambda b, q, m: self.station.list_reports(q),
+            write=False,
+        )
+        # plural / lifecycle aliases for the nested handover operations
+        self._add(
+            "POST",
+            r"/sludge/shipments/([^/]+)/handovers$",
+            lambda b, q, m: self.station.register_handover(m.group(1), b),
+        )
+        self._add(
+            "POST",
+            r"/sludge/shipments/([^/]+)/returns$",
+            lambda b, q, m: self.station.confirm_return(m.group(1), b),
+        )
+        self._add(
+            "POST",
+            r"/sludge/reports/([^/]+)/close$",
+            lambda b, q, m: self.station.complete_report(m.group(1), b),
+        )
+        self._add(
+            "POST",
+            r"/sludge/reports/([^/]+)/release$",
+            lambda b, q, m: self.station.complete_report(m.group(1), b),
+        )
+        self._add(
+            "POST",
+            r"/sludge/reports/([^/]+)/isolation$",
+            lambda b, q, m: self.station.register_isolation_receipts(m.group(1), b),
+        )
+        # top-level isolation receipt endpoint carries report_id in the body
+        self._add(
+            "POST",
+            r"/sludge/isolation-receipts$",
+            lambda b, q, m: self.station.register_isolation_receipts_body(b),
+        )
+        self._add(
+            "GET",
+            r"/sludge/quarantine$",
+            lambda b, q, m: self.station.list_reports(q),
+            write=False,
+        )
     # ------------------------------------------------------------------
     def dispatch(
         self,
