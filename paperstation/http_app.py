@@ -24,6 +24,7 @@ from typing import Callable, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .model import StationError
+from .journal import Journal, replay_journal
 from .rational import DEFAULT_PRECISION, encode
 from .service import Station
 
@@ -31,8 +32,9 @@ ROUTE_RE = re.compile(r"^/([a-zA-Z0-9_-]+)(?:/([a-zA-Z0-9_-]+))?(?:/([a-zA-Z0-9_
 
 
 class Api:
-    def __init__(self, station: Station):
+    def __init__(self, station: Station, journal: Optional[Journal] = None):
         self.station = station
+        self.journal = journal
         self.routes: list = []
         self._register()
 
@@ -156,11 +158,109 @@ class Api:
             lambda b, q, m: self.station.list_over_limits(q.get("cycle_id")),
             write=False,
         )
-
+        # ------------------------------------------------------------------
+        # finance: tariffs, bills, adjustments, simulated bank flows
+        # ------------------------------------------------------------------
+        self._add(
+            "PUT",
+            r"/finance/tariffs$",
+            lambda b, q, m: self.station.set_tariff(b),
+        )
+        self._add(
+            "GET",
+            r"/finance/tariffs$",
+            lambda b, q, m: self.station.list_tariffs(q.get("month")),
+            write=False,
+        )
+        self._add(
+            "POST",
+            r"/finance/bills$",
+            lambda b, q, m: self.station.issue_bill(b),
+        )
+        self._add(
+            "GET",
+            r"/finance/bills$",
+            lambda b, q, m: self.station.list_bills(q.get("month")),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/finance/bills(?:/([^/]+))?$",
+            lambda b, q, m: self.station.get_bill(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/finance/adjustments$",
+            lambda b, q, m: self.station.list_adjustments(
+                q.get("correction_id"), q.get("bill_id"), q.get("workshop")
+            ),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/finance/adjustments(?:/([^/]+))?$",
+            lambda b, q, m: self.station.get_adjustment(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "POST",
+            r"/bank/payments$",
+            lambda b, q, m: self.station.register_payment(b),
+        )
+        self._add(
+            "GET",
+            r"/bank/payments$",
+            lambda b, q, m: self.station.list_payments(q.get("workshop")),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/bank/payments(?:/([^/]+))?$",
+            lambda b, q, m: self.station.get_payment(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "POST",
+            r"/bank/reversals$",
+            lambda b, q, m: self.station.register_reversal(b),
+        )
+        self._add(
+            "GET",
+            r"/bank/reversals(?:/([^/]+))?$",
+            lambda b, q, m: self.station.get_reversal(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/bank/transactions(?:/([^/]+))?$",
+            lambda b, q, m: self.station.bank_txn_view(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/finance/accounts$",
+            lambda b, q, m: self.station.account_view(q.get("workshop")),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/finance/accounts(?:/([^/]+))?$",
+            lambda b, q, m: self.station.account_view(m.group(1)),
+            write=False,
+        )
     # ------------------------------------------------------------------
-    def dispatch(self, method: str, path: str, body: dict, query: dict) -> Tuple[int, dict, bool]:
+    def dispatch(
+        self,
+        method: str,
+        path: str,
+        body: dict,
+        query: dict,
+        *,
+        from_journal: bool = False,
+    ) -> Tuple[int, dict, bool]:
         cleaned = path.rstrip("/") or "/"
-        for route_method, pattern, handler, _write in self.routes:
+        for route_method, pattern, handler, write in self.routes:
             match = pattern.match(cleaned)
             if not match:
                 continue
@@ -168,11 +268,12 @@ class Api:
                 continue
             receipt = body.get("receipt")
             preexisting = isinstance(receipt, str) and receipt in self.station.receipts
-            try:
-                with self.station.lock:
-                    result = handler(body, query, match)
-            except StationError:
-                raise
+            with self.station.lock:
+                result = handler(body, query, match)
+                # Successful mutations are journaled inside the same lock so
+                # the on-disk order equals the applied order.
+                if write and not from_journal and self.journal is not None:
+                    self.journal.append(method, cleaned, body)
             return 200, result, preexisting
         raise StationError("not_found", f"no route for {method} {path}", 404)
 
@@ -285,11 +386,22 @@ def error_payload(exc: StationError) -> dict:
     }
 
 
-def build_server(host: str = "127.0.0.1", port: int = 8080, precision: int = DEFAULT_PRECISION):
-    api = Api(Station(precision=precision))
+def build_server(
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    precision: int = DEFAULT_PRECISION,
+    state_file: Optional[str] = None,
+):
+    journal = Journal(state_file)
+    api = Api(Station(precision=precision), journal=journal)
+    # Validate and replay the whole journal before appending new writes, so a
+    # corrupt or partially written line fails startup loudly instead of being
+    # silently extended.
+    replayed, receipt_replays = replay_journal(journal, api)
+    journal.open_for_append()
     handler = type("BoundHandler", (Handler,), {"api": api, "precision": precision})
     httpd = ThreadingHTTPServer((host, port), handler)
-    return httpd, api
+    return httpd, api, replayed, receipt_replays
 
 
 def main(argv: Optional[list] = None) -> int:
@@ -297,15 +409,29 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--precision", type=int, default=DEFAULT_PRECISION)
+    parser.add_argument(
+        "--state-file",
+        default=None,
+        help="append-only journal path; when set, state survives process restarts",
+    )
     args = parser.parse_args(argv)
-    httpd, _api = build_server(args.host, args.port, args.precision)
-    print(f"paperstation listening on http://{args.host}:{args.port}")
+    httpd, _api, replayed, receipt_replays = build_server(
+        args.host, args.port, args.precision, args.state_file
+    )
+    if args.state_file:
+        print(
+            f"paperstation state journal: {args.state_file} "
+            f"(replayed {replayed} requests, {receipt_replays} idempotent receipts)",
+            flush=True,
+        )
+    print(f"paperstation listening on http://{args.host}:{args.port}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         httpd.server_close()
+        _api.journal.close()
     return 0
 
 

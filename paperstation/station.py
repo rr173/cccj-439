@@ -87,6 +87,18 @@ class StationCore:
         self.reviews: Dict[str, ReviewItem] = {}
         self.over_limits: Dict[str, OverLimitOrder] = {}
         self.receipts: Dict[str, Receipt] = {}
+        # finance ledger containers (see paperstation.finance)
+        self.tariffs: Dict[str, object] = {}
+        self.bills: Dict[str, object] = {}
+        self.bill_by_month: Dict[str, str] = {}
+        self.adjustments: Dict[str, object] = {}
+        self.payments: Dict[str, object] = {}
+        self.payment_by_serial: Dict[str, str] = {}
+        self.reversals: Dict[str, object] = {}
+        self.reversal_by_serial: Dict[str, str] = {}
+        self.pending_reversals: Dict[str, str] = {}
+        self.bank_txns: Dict[str, object] = {}
+        self._payment_seq = 0
         self._counters: Dict[str, int] = {}
         self._slot_seq: Dict[str, int] = {sid: 0 for sid in self.slots}
         self._reservation_seq = 0

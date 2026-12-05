@@ -15,6 +15,7 @@ from .model import (
 from .station import (
     StationCore, add_alloc, alloc_total, copy_alloc, fingerprint_of,
 )
+from .finance import FinanceLedger
 from .rational import QuantityError, parse_quantity
 
 ZERO = Fraction(0)
@@ -32,7 +33,7 @@ def _entry_cycles_by_month(core, month: str) -> List[Cycle]:
     return [c for c in core.cycles.values() if c.month == month]
 
 
-class Station(StationCore):
+class Station(StationCore, FinanceLedger):
     # ------------------------------------------------------------------
     # view helpers
     # ------------------------------------------------------------------
@@ -253,9 +254,17 @@ class Station(StationCore):
                 return replay
             if cycle_id in self.cycles:
                 raise conflict("already_exists", f"cycle {cycle_id!r} already exists")
+            month = model._month(body.get("month"))
+            if month in self.bill_by_month:
+                raise conflict(
+                    "month_locked",
+                    f"month {month} has an issued bill; its cycle range is locked "
+                    "and no new cycle can be created",
+                    {"month": month, "bill_id": self.bill_by_month[month]},
+                )
             cycle = Cycle(
                 id=cycle_id,
-                month=model._month(body.get("month")),
+                month=month,
                 volume_capacity=model._q(body, "volume_capacity"),
                 load_capacity=model._q(body, "load_capacity"),
             )
@@ -522,6 +531,7 @@ class Station(StationCore):
             new_volume=new_volume,
             new_load=new_load,
             reason=reason,
+            receipt=body.get("receipt"),
         )
         self.corrections[correction.id] = correction
         response = {
@@ -567,6 +577,7 @@ class Station(StationCore):
             new_volume=new_volume,
             new_load=new_load,
             reason=reason,
+            receipt=body.get("receipt"),
         )
 
         recomputed: Dict[str, Tuple[dict, dict]] = {}   # entry -> (old, new)
@@ -630,12 +641,21 @@ class Station(StationCore):
             )
             correction.review_id = review.id
         self.corrections[correction.id] = correction
+        # Finance: re-price impacted issued-bill lines inside the same
+        # transaction so a correction and all its adjustments take effect
+        # together (a duplicate receipt never reaches here, so no double
+        # adjustments are possible).
+        finance_adjustments = self.finance_adjustments_for_correction(
+            correction, affected_cycles
+        )
+        correction.adjustment_ids = [adj.id for adj in finance_adjustments]
         response = {
             "correction": self.correction_view(correction),
             "intake": self.intake_view(intake),
             "review": None if review is None else self.review_view(review),
             "affected_cycles": [self.cycle_view(c) for c in affected_cycles],
             "updated_reservations": reservation_changes,
+            "adjustments": [self.adjustment_view(adj) for adj in finance_adjustments],
         }
         self.remember_receipt(
             body.get("receipt"), f"intake.correct:{intake.id}", body, response
@@ -810,6 +830,7 @@ class Station(StationCore):
             "settled_differences": correction.differences,
             "unattributable_withdrawals": correction.anomalies,
             "review_id": correction.review_id,
+            "adjustment_ids": list(correction.adjustment_ids),
             "created": correction.created,
         }
 

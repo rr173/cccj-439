@@ -17,7 +17,7 @@ from paperstation.service import Station
 class ServerCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.httpd, cls.api = build_server("127.0.0.1", 0)
+        cls.httpd, cls.api, _replayed, _receipts = build_server("127.0.0.1", 0)
         cls.port = cls.httpd.server_address[1]
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.thread.start()
@@ -176,6 +176,148 @@ class HttpFlowTests(ServerCase):
             {"resolution": "已核对"},
         )
         self.assertEqual("resolved", resolved["review"]["status"])
+
+
+class HttpFinanceTests(ServerCase):
+    def _ready_month(self):
+        s = self.seed()
+        r = s.create_intake({"workshop": "A", "volume": "100", "load": "10"})
+        intake = r["intake"]["id"]
+        s.verify_intake(intake, {"volume": "100", "load": "10"})
+        s.feed_intake(intake, {"cycle_id": "cyc-1"})
+        s.open_cycle("cyc-1", {})
+        s.close_cycle("cyc-1", {})
+        return intake
+
+    def test_bill_payment_reversal_and_statement_over_http(self):
+        intake = self._ready_month()
+        status, body = self.call(
+            "PUT",
+            "/finance/tariffs",
+            {"month": "2026-12", "threshold": "5",
+             "in_rate": "100", "over_rate": "300"},
+        )
+        self.assertEqual(200, status)
+        self.assertEqual("5", body["tariff"]["threshold"]["exact"])
+
+        status, body = self.call(
+            "POST", "/finance/bills", {"month": "2026-12"}
+        )
+        self.assertEqual(200, status)
+        bill_id = body["bill"]["id"]
+        line = body["bill"]["lines"][0]
+        # exact quantities and integer-fen money cross the wire separately
+        self.assertEqual("10", line["billable_load"]["exact"])
+        self.assertEqual(2000, line["amount"]["cents"])
+        self.assertEqual("20.00", line["amount"]["yuan"])
+        self.assertEqual("entry-0001", line["details"][0]["entry_id"])
+
+        # re-send returns the same bill
+        _, replay = self.call("POST", "/finance/bills", {"month": "2026-12"})
+        self.assertTrue(replay["reissued"])
+        self.assertEqual(bill_id, replay["bill"]["id"])
+
+        # bank payment and its idempotent replay
+        pay = {
+            "bank_serial": "BK-1", "workshop": "A", "amount_cents": 2000,
+            "receipt": "pay-1",
+        }
+        first = self.call("POST", "/bank/payments", pay)
+        second = self.call("POST", "/bank/payments", pay)
+        self.assertEqual(first[1], second[1])
+
+        _, account = self.call("GET", "/finance/accounts/A")
+        month = account["account"]["months"][0]
+        self.assertEqual(0, month["due"]["cents"])
+        self.assertEqual("BK-1", month["allocations"][0]["bank_serial"])
+
+        # full reversal reopens the debt
+        status, body = self.call(
+            "POST", "/bank/reversals",
+            {"bank_serial": "RV-1", "payment_serial": "BK-1"},
+        )
+        self.assertEqual(200, status)
+        _, account = self.call("GET", "/finance/accounts/A")
+        self.assertEqual(2000, account["account"]["months"][0]["due"]["cents"])
+
+        # a later correction produces an adjustment and the original bill stays
+        _, corrected = self.call(
+            "POST",
+            f"/intakes/{intake}/correct",
+            {"mode": "post_hoc", "volume": "100", "load": "12",
+             "reason": "复检", "receipt": "corr-1"},
+        )
+        self.assertEqual(1, len(corrected["adjustments"]))
+        adj_id = corrected["adjustments"][0]["id"]
+        _, adj = self.call("GET", f"/finance/adjustments/{adj_id}")
+        self.assertEqual(600, adj["adjustment"]["delta"]["cents"])
+        _, original = self.call("GET", f"/finance/bills/{bill_id}")
+        self.assertEqual(2000, original["bill"]["lines"][0]["amount"]["cents"])
+        _, bills = self.call("GET", "/finance/bills?month=2026-12")
+        self.assertEqual(1, len(bills["bills"]))
+
+    def test_bank_serial_conflict_returns_409(self):
+        self.seed()
+        self.call(
+            "POST", "/bank/payments",
+            {"bank_serial": "BK-1", "workshop": "A", "amount_cents": 1000},
+        )
+        status, body = self.call(
+            "POST", "/bank/payments",
+            {"bank_serial": "BK-1", "workshop": "A", "amount_cents": 1001},
+        )
+        self.assertEqual(409, status)
+        self.assertEqual("bank_serial_conflict", body["error"]["code"])
+
+    def test_billing_before_all_cycles_closed_returns_409(self):
+        self.seed()
+        self.call(
+            "PUT", "/finance/tariffs",
+            {"month": "2026-12", "threshold": "5",
+             "in_rate": "100", "over_rate": "300"},
+        )
+        status, body = self.call("POST", "/finance/bills", {"month": "2026-12"})
+        self.assertEqual(409, status)
+        self.assertEqual("cycles_not_closed", body["error"]["code"])
+
+    def test_bad_payment_amount_returns_422(self):
+        self.seed()
+        status, body = self.call(
+            "POST", "/bank/payments",
+            {"bank_serial": "BK-1", "workshop": "A", "amount_cents": -5},
+        )
+        self.assertEqual(422, status)
+        self.assertEqual("invalid_request", body["error"]["code"])
+
+    def test_finance_routes_are_journaled_when_state_file_set(self):
+        import tempfile
+        from pathlib import Path
+        from paperstation.journal import Journal
+        with tempfile.TemporaryDirectory() as tmp:
+            state = str(Path(tmp) / "j.journal")
+            journal = Journal(state)
+            journal.open_for_append()
+            self.api.journal = journal
+            try:
+                self._ready_month()
+                self.call(
+                    "PUT", "/finance/tariffs",
+                    {"month": "2026-12", "threshold": "5",
+                     "in_rate": "100", "over_rate": "300"},
+                )
+                self.call(
+                    "POST", "/bank/payments",
+                    {"bank_serial": "BK-X", "workshop": "A",
+                     "amount_cents": 100},
+                )
+            finally:
+                self.api.journal.close()
+                self.api.journal = None
+            content = Path(state).read_text(encoding="utf-8")
+            self.assertIn("/finance/tariffs", content)
+            self.assertIn("/bank/payments", content)
+            # GETs are not journaled
+            self.assertNotIn("/finance/accounts", content)
 
 
 if __name__ == "__main__":

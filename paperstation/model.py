@@ -255,6 +255,8 @@ class Correction:
     differences: List[dict] = field(default_factory=list)
     anomalies: List[dict] = field(default_factory=list)
     review_id: Optional[str] = None
+    adjustment_ids: List[str] = field(default_factory=list)
+    receipt: Optional[str] = None
 
 
 @dataclass
