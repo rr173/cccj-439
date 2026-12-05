@@ -109,6 +109,20 @@ class StationCore:
         self.reports: Dict[str, object] = {}              # report id -> QuarantineReport
         self.report_by_lab_no: Dict[str, str] = {}
         self.isolation_receipts: Dict[tuple, object] = {}  # (report_id, bag_no) -> IsolationReceipt
+        # reclaimed-effluent reuse: saleable batches, point/shift loading
+        # slots, workshop commitments, two-step truck loadings and delivery
+        # facts (records are defined in paperstation.water and driven by
+        # WaterLedger)
+        self.water_shift: int = 1
+        self.water_batches: Dict[str, object] = {}          # batch_no -> WaterBatch
+        self.water_losses: Dict[str, object] = {}           # loss id -> WaterLoss
+        self.water_slots: Dict[tuple, object] = {}          # (point_id, shift) -> LoadingSlot
+        self.water_commitments: Dict[str, object] = {}      # commitment id -> WaterCommitment
+        self.water_loadings: Dict[str, object] = {}         # loading id -> TruckLoading
+        self.water_deliveries: Dict[str, object] = {}       # delivery id -> WaterDelivery
+        self.water_overdues: Dict[str, object] = {}          # overdue id -> WaterOverdue
+        self.water_overdue_by_commitment: Dict[str, str] = {}
+        self.water_shift_events: Dict[str, object] = {}     # shift event id -> WaterShiftEvent
         self._payment_seq = 0
         self._counters: Dict[str, int] = {}
         self._slot_seq: Dict[str, int] = {sid: 0 for sid in self.slots}

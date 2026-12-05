@@ -424,6 +424,201 @@ class Api:
             lambda b, q, m: self.station.list_reports(q),
             write=False,
         )
+        # ------------------------------------------------------------------
+        # reclaimed-effluent reuse: saleable batches, loading point/shift
+        # slots, workshop commitments, FIFO coverage/dispatch and the
+        # two-step open-loading -> complete-truck pickup
+        # ------------------------------------------------------------------
+        self._add(
+            "GET",
+            r"/water$",
+            lambda b, q, m: self.station.water_state(),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/state$",
+            lambda b, q, m: self.station.water_state(),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/overview$",
+            lambda b, q, m: self.station.dispatch_report(q),
+            write=False,
+        )
+        self._add(
+            "POST",
+            r"/water/shifts/advance$",
+            lambda b, q, m: self.station.advance_water_shift(b),
+        )
+        self._add(
+            "POST",
+            r"/water/shift/advance$",
+            lambda b, q, m: self.station.advance_water_shift(b),
+        )
+        self._add(
+            "GET",
+            r"/water/shifts$",
+            lambda b, q, m: {"shift_events": [
+                self.station.water_shift_event_view(e)
+                for e in sorted(self.station.water_shift_events.values(), key=lambda e: e.seq)
+            ], "current_shift": self.station.water_shift},
+            write=False,
+        )
+        self._add(
+            "POST", r"/water/batches$", lambda b, q, m: self.station.register_water_batch(b)
+        )
+        self._add(
+            "GET",
+            r"/water/batches$",
+            lambda b, q, m: self.station.list_water_batches(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/batches/([^/]+)$",
+            lambda b, q, m: self.station.get_water_batch(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "POST",
+            r"/water/batches/([^/]+)/loss$",
+            lambda b, q, m: self.station.report_water_loss(m.group(1), b),
+        )
+        self._add(
+            "POST",
+            r"/water/losses$",
+            lambda b, q, m: self.station.report_water_loss_body(b),
+        )
+        self._add(
+            "GET",
+            r"/water/losses$",
+            lambda b, q, m: self.station.list_water_losses(q),
+            write=False,
+        )
+        self._add(
+            "POST",
+            r"/water/loading-slots$",
+            lambda b, q, m: self.station.register_loading_slot(b),
+        )
+        self._add(
+            "POST",
+            r"/water/slots$",
+            lambda b, q, m: self.station.register_loading_slot(b),
+        )
+        self._add(
+            "GET",
+            r"/water/loading-slots$",
+            lambda b, q, m: self.station.list_loading_slots(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/slots$",
+            lambda b, q, m: self.station.list_loading_slots(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/loading-slots/([^/]+)$",
+            lambda b, q, m: self.station.get_loading_point(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/points/([^/]+)$",
+            lambda b, q, m: self.station.get_loading_point(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "POST",
+            r"/water/commitments$",
+            lambda b, q, m: self.station.create_water_commitment(b),
+        )
+        self._add(
+            "POST",
+            r"/water/requests$",
+            lambda b, q, m: self.station.create_water_commitment(b),
+        )
+        self._add(
+            "GET",
+            r"/water/commitments$",
+            lambda b, q, m: self.station.list_water_commitments(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/requests$",
+            lambda b, q, m: self.station.list_water_commitments(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/commitments/([^/]+)$",
+            lambda b, q, m: self.station.get_water_commitment(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/requests/([^/]+)$",
+            lambda b, q, m: self.station.get_water_commitment(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/dispatch$",
+            lambda b, q, m: self.station.dispatch_report(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/report$",
+            lambda b, q, m: self.station.dispatch_report(q),
+            write=False,
+        )
+        self._add(
+            "POST", r"/water/loadings$", lambda b, q, m: self.station.open_water_loading(b)
+        )
+        self._add(
+            "GET",
+            r"/water/loadings$",
+            lambda b, q, m: self.station.list_water_loadings(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/loadings/([^/]+)$",
+            lambda b, q, m: self.station.get_water_loading(m.group(1)),
+            write=False,
+        )
+        self._add(
+            "POST",
+            r"/water/loadings/([^/]+)/complete$",
+            lambda b, q, m: self.station.complete_water_loading(m.group(1), b),
+        )
+        self._add(
+            "POST",
+            r"/water/loadings/([^/]+)/deliver$",
+            lambda b, q, m: self.station.complete_water_loading(m.group(1), b),
+        )
+        self._add(
+            "POST",
+            r"/water/deliveries$",
+            lambda b, q, m: self.station.complete_water_loading(None, b),
+        )
+        self._add(
+            "GET",
+            r"/water/deliveries$",
+            lambda b, q, m: self.station.list_water_deliveries(q),
+            write=False,
+        )
+        self._add(
+            "GET",
+            r"/water/deliveries/([^/]+)$",
+            lambda b, q, m: self.station.get_water_delivery(m.group(1)),
+            write=False,
+        )
     # ------------------------------------------------------------------
     def dispatch(
         self,

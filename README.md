@@ -1,6 +1,6 @@
 # 区域纸作坊废水处理站后端
 
-用 Python 标准库实现的本地 HTTP 接口，记录作坊申报量、站点实测值、两个中间槽的混合与按比例抽取、处理周期容量与月度负荷额度，并输出归属、合规和待复核信息。此外还提供压滤污泥的封袋、整袋换装血缘、外运签收/拒收/返抵保管链与异常化验追封（隔离、回执、办结）业务，见下文「污泥封袋、换装与追封」。
+用 Python 标准库实现的本地 HTTP 接口，记录作坊申报量、站点实测值、两个中间槽的混合与按比例抽取、处理周期容量与月度负荷额度，并输出归属、合规和待复核信息。此外还提供压滤污泥的封袋、整袋换装血缘、外运签收/拒收/返抵保管链与异常化验追封（隔离、回执、办结）业务，见下文「污泥封袋、换装与追封」；以及把达标出水按批次/装水口班次档供给纸作坊回用的承诺确认、FIFO 保供、报损短缺、到期欠交与「开装→交车」两步提水业务，见下文「达标出水回用」。
 
 所有金额（体积与污染负荷）在内部一律使用 `fractions.Fraction`。小数只出现在响应里，并且是单向的显示舍入（默认 6 位，可用 `?precision=` 或启动参数调整），舍入值不会回写、不参与任何余额或分摊计算。
 
@@ -13,6 +13,7 @@ python3 -m paperstation --state-file data/journal.log   # 重启后状态保留
 python3 -I -m unittest discover -s tests       # 测试
 bash examples/reconciliation_demo.sh           # 计量→账单→银行对账→重启 全流程示例
 bash examples/sludge_trace_demo.sh             # 污泥封袋→换装→外运→异常追封→办结→重启 示例
+bash examples/water_reuse_demo.sh              # 达标出水批次→班次档→承诺→报损FIFO→开装/交车→到期欠交→重启续办 示例
 ```
 
 需要 Python 3.9+，无第三方依赖。默认数据保存在进程内存中（重启即清空）；加 `--state-file` 后所有写请求进入只追加的预写日志（每行一个 JSON、写入即 `fsync`），启动时按序重放，账单、补差、银行流水与抵扣关系都能跨重启恢复，适合单站点本地部署或作为上层系统的记账内核。
@@ -58,6 +59,17 @@ bash examples/sludge_trace_demo.sh             # 污泥封袋→换装→外运�
 | 追封查询随返抵/回执更新，给出保管方与待办；办结须解除化验单号且全部袋子站内隔离或厂方确认 | `GET /sludge/reports/{id}` 的 `affected_bags`/`todos`/`ready_to_close`；`POST .../complete` 校验，办结时冻结清单与凭据快照 |
 | 多份报告可涉及同一袋；一份办结不影响其余 | 覆盖与凭据均按报告独立派生；仅 `open` 报告参与拦截；办结报告保留 `snapshot` |
 | 污泥新业务同样回执幂等、批量原子、并发线性一致、重启可查 | 全部 `/sludge/*` 写接口支持 `receipt`（同号同内容重放、同号异内容 409 `receipt_conflict`），写 WAL 并重放 |
+| 已关闭周期登记实测可售水批次：唯一批号、普通/高等级、正整数升 | `POST /water/batches`（`cycle_id` 必须 `closed`，否则 409 `cycle_not_closed`；批号唯一）；`GET /water/batches/{batch_no}` 给登记/报损/已提/在装占用/剩余 |
+| 每个装水口的一班指定一个批次与当班上限；同批可跨口跨班；班次为递增整数、站方推进、过班额度失效；只能登记当前/未来档 | `POST /water/loading-slots`（`(point_id,shift)` 唯一，`shift>=current_shift`）；`POST /water/shifts/advance` 逐班推进；过去班次的档位不再参与安排 |
+| 作坊申请：所需等级、正整数升、含两端起止班次，可分次提；高等级可供普通需求 | `POST /water/commitments`；统一 FIFO 覆盖引擎按确认顺序分配「批次×装水口×班次」格子，优先早班次、同班次优先普通批以节省高等级 |
+| 新申请与已有未到期承诺都能足量兑现才确认 | 确认前用同一引擎做候选 dry-run；任一未到期单（含新单）`short>0` 即整单拒绝 409 `commitment_not_fully_coverable`，不建承诺 |
+| 报损只扣尚未被装水口占用的库存；即便承诺短缺也据实扣；短缺按确认先后尽量保住每笔 | `POST /water/batches/{no}/loss`（上限=登记-累计报损-实提-在装占用，超报 409 `loss_exceeds_unoccupied`）；报损响应直接带回 FIFO 调度视图 |
+| 调度逐单列已提/装水中占用/还能安排/短缺，并给剩余提水安排（批次、口、班次、升） | `GET /water/dispatch`（或 `/water/report`）；单查 `GET /water/commitments/{id}`；恒等式 `需求=已提+占用+可安排+短缺+到期欠交` |
+| 过了末班仍未提到的量冻结为到期欠交，后续补库存不改写 | 推进班次时为 `end_shift` 刚过且未清的承诺建 `water-overdue` 冻结记录；过期单退出覆盖引擎，新批次/新档不冲抵 |
+| 开装两步之一：指定承诺单、当前装水口、本车上限，同时留住批次库存与本班额度 | `POST /water/loadings`；先做批次可用量与档剩余上限硬校验，再用「加入虚拟占用后的同一 FIFO 引擎」比对各单开装前可兑现量，任一单下降即 409 `loading_breaks_priority` |
+| 交车登记实提（可为零、不得超过开装上限），实提才消耗库存与额度，未提归还 | `POST /water/loadings/{id}/complete`（或 `POST /water/deliveries` 带 `loading_id`）；消耗全部由只追加提水事实派生，开装占用在交车后按实提核销、差额自动释放 |
+| 本班仍有车在装不得推进班次 | `advance` 检查 `status=open` 开装单，有则 409 `truck_loading_in_shift` 并列明车辆 |
+| 并发开装/报损/交车不超用批次库存与装水额度；回执去重；重启可续办在装车 | 全部 `/water/*` 写接口在同一把可重入锁内、支持 `receipt` 与 WAL；开装单及其交车按日志顺序重放，重启后 `GET /water/loadings?status=open` 仍可交车 |
 
 ## 接口
 
@@ -171,6 +183,82 @@ bash examples/sludge_trace_demo.sh             # 污泥封袋→换装→外运�
 5. 所有 `/sludge/*` 写接口都支持顶层 `receipt`：同一回执同内容重放返回首次响应（响应头 `Idempotent-Replay: true`），同一回执用于不同请求体返回 409 `receipt_conflict`；所有写请求与既有接口一样在锁内落 WAL，重启按序重放后事实与待办完整恢复。
 
 curl 全流程见 `examples/sludge_trace_demo.sh`（自动建周期、封袋、换装、装车、混合交接、报告、拦截演示、厂方回执、拒收返抵、办结、回执冲突与重启恢复）。
+
+## 达标出水回用（纸作坊供水，新增业务）
+
+处理站把达标出水登记为可售批次，按「装水口 × 班次」开放供水档，作坊在可提班次范围内申请承诺；调度员当场确认，车辆在装水口分「开装（预留）→ 交车（实提）」两步放行。批次报损后按承诺确认先后（FIFO）尽量保住每笔能兑现的升数；过了末班未提的量冻结为到期欠交。所有升数均为**正整数整数**（请求/报损/上限也接受整数字符串），不涉及分数。本模块与既有业务共用同一把锁、同一套 receipt 幂等与同一 WAL，代码在 `paperstation/water.py`（`WaterLedger` 混入 `Station`），测试见 `tests/test_water.py`，全流程示例见 `examples/water_reuse_demo.sh`。
+
+### 核心口径（一个引擎贯穿确认、查询、报损与开装）
+
+- 两类稀缺资源：**批次库存**（`登记升数 − 累计报损 − 已实提`，开装单按 `max_liters` 占用）与**装水档当班上限**（`cap_liters − 该口该班已实提 − 开装占用`）。
+- 每个承诺单按确认序号 `seq` 参与 FIFO 贪心：依次把其未满足需求分配到可行格子 `(批次, 装水口, 班次)`，约束为班次落在 `[start_shift,end_shift]` 且 `shift>=当前班次`（过班额度失效）、水质 `批次等级 >= 需求等级`（`ordinary < high`，高等级可供普通）、批次剩余与档剩余。格子排序为「班次升序 → 兼容等级升序（优先普通批，节省高等级）→ 批次登记序 → 装水口」，保证方案确定。
+- 每单派生四量：`delivered_liters`（交车实提事实之和）、`occupied_liters`（在装开装单上限之和）、`arrangeable_liters`（引擎新分配的剩余安排）、`short_liters`（资源不足部分）；过期单另有冻结的 `overdue_liters`。活动单恒等式：`liters = delivered + occupied + arrangeable + short`。
+- **确认**用同一引擎对「已有单 + 候选新单」dry-run，要求所有未到期单 `short=0`，否则整次拒绝且不落单。
+- **报损**只接受不超过「未被开装占用的库存」的数量；报损本身只累加 `loss_liters`，覆盖方案下次查询时整体重算（不存储易失分配）。
+- **开装**先过批次/档硬上限与承诺余量校验，再用「加入这笔虚拟占用」的同一引擎重算；只有每笔承诺的 `coverable_liters` 都不低于开装前（含既有在办占用）才放行，否则 409 `loading_breaks_priority` 并在 `details.violations` 给出每单前后可兑现量。
+- **交车**只追加一笔提水事实；库存与额度消耗全部由事实派生，开装占用在单完成后移除，`max−actual` 自动归还。
+
+### 班次与基础数据
+
+- `GET /water/state`（根路径 `GET /water` 同义）— 当前班次（初始为 `1`）、各类计数、登记/报损/已提/占用/欠交总量、`shift_advance_blocked` 与在装单 id。`GET /water/overview` 等价于完整调度总览。
+- `GET /water/shifts` — 班次推进事件历史（每次推进记录新生效的到期欠交单）。
+- `POST /water/shifts/advance`（别名 `POST /water/shift/advance`）`{shift?（必须=当前+1）, receipt?}` — 推进一班；存在 `open` 开装单时 409 `truck_loading_in_shift`（`details.open_loadings` 列明车辆）。推进时把所有 `end_shift < 新班次` 且未冻结的承诺按 `需求−已提` 生成到期欠交记录（零余量不建）。
+
+### 批次（售水批次）
+
+- `POST /water/batches` `{cycle_id, batch_no, grade:"ordinary"|"high"（也接受 普通/高等级/高级 等别名）, liters:正整数, receipt?}` — 为**已关闭**周期登记批次；`batch_no` 全局唯一。返回 `batch` 视图。
+- `GET /water/batches?grade=&cycle_id=`、`GET /water/batches/{batch_no}` — 清单/详情。详情含 `loss_events`、该批全部 `deliveries`，以及 `liters / loss_liters / delivered_liters / reserved_liters / remaining_liters(=登记−报损−已提) / available_liters(=剩余−在装占用)`。
+- `POST /water/batches/{batch_no}/loss`（顶层别名 `POST /water/losses`，体带 `batch_no`；`GET /water/losses?batch_no=` 列报损事件）`{liters:正整数, reason?, receipt?}` — 报损；超过可损量 409 `loss_exceeds_unoccupied`（details 给出登记/报损/已提/占用/可损量）。成功响应含 `loss`、更新后的 `batch` 与完整 `dispatch`（可当场看到 FIFO 影响）。
+
+### 装水口班次档（装水档）
+
+- `POST /water/loading-slots`（别名 `POST /water/slots`）`{point_id（或 bay_id）, shift:正整数, batch_no, cap_liters:正整数, receipt?}` — 登记「某装水口某班供某批、上限若干升」；`(point_id,shift)` 唯一（重复 409 `loading_slot_exists`），`shift < current_shift` 报 409 `shift_in_past`，批次须存在。
+- `GET /water/loading-slots?point_id=&shift=&batch_no=`（别名 `/water/slots`）、`GET /water/loading-slots/{point_id}`（或 `/water/points/{point_id}`）— 档清单/某口全部班次；每个档视图含 `delivered_liters / reserved_liters / remaining_cap_liters` 与批次等级。
+
+### 作坊承诺单
+
+- `POST /water/commitments`（别名 `POST /water/requests`）`{workshop（须为已建作坊）, grade, liters:正整数, start_shift, end_shift（含两端、start<=end、end>=当前班）, receipt?}` — 确认新承诺；资源不足（含任一既有未到期单不能足量）返回 409 `commitment_not_fully_coverable`，`details.candidate` 与 `details.uncovered_commitments` 给出缺口与各自安排。成功返回 `commitment`（含四量、`arrangement` 剩余安排、`loadings`、`deliveries`）。
+- `GET /water/commitments?workshop=&status=active|expired`（别名 `/water/requests`）、`GET /water/commitments/{id}` — 逐单查询。
+
+### 调度总览与剩余安排
+
+- `GET /water/dispatch`（别名 `GET /water/report`，支持 `?workshop=&status=`）— 返回：
+  - `current_shift`、`summary`（各列合计、安排行数/升数、在装车辆数）；
+  - `commitments[]`：按确认顺序逐单给出 `status`、`liters`、窗口、`delivered_liters`、`occupied_liters`、`arrangeable_liters`、`short_liters`、`overdue_liters` 与本单 `arrangement[]`；
+  - `arrangement[]`：全局**剩余提水安排**，每行 `{commitment_id, workshop, batch_no, batch_grade(_label), point_id, shift, cap_liters, liters}`，即「哪笔承诺、哪个批次、哪个装水口、哪个班次、多少升」；
+  - `batches[]`、`loading_slots[]`、`open_loadings[]`、`shift_events[]` 供调度员核对资源与在途车辆。
+
+### 实际提水（两步）
+
+- `POST /water/loadings` `{commitment_id, point_id, max_liters:正整数, receipt?}` — **开装**。校验：承诺未过期且当前班在窗口内；该口当前班有档位且批次等级满足；`本车上限 + 该单既有在装 <= 需求−已提`；`max` 不超过批次 `available_liters` 与档 `remaining_cap_liters`；最后通过 FIFO 保全校验。成功返回 `loading`（id 形如 `water-loading-0001`，状态 `open`，快照 `batch_no/shift`）、更新后的 `commitment/slot/batch`。
+- `GET /water/loadings?status=open|completed&commitment_id=&point_id=`、`GET /water/loadings/{id}` — 开装单查询（含交车事实）。
+- `POST /water/loadings/{id}/complete`（别名 `.../deliver`；顶层 `POST /water/deliveries` 体带 `loading_id`）`{actual_liters:非负整数（可 0）, receipt?}` — **交车**：仅 `open` 单可交一次（重复交车 409 `loading_not_open`），`actual <= max_liters`（否则 409 `actual_exceeds_max`）。追加 `water-delivery-*` 单笔提水事实并把开装单置 `completed`；实提才正式消耗批次库存与当班额度，未提部分随占用释放归还。
+- `GET /water/deliveries?commitment_id=&batch_no=&loading_id=&workshop=&point_id=&shift=`、`GET /water/deliveries/{id}` — 单笔提水事实可查（只追加、永不改写）。
+
+所有 `/water/*` 写接口都支持顶层 `receipt`：同一回执同内容重放返回首次响应（响应头 `Idempotent-Replay: true`），同回执不同内容 409 `receipt_conflict`；写请求与既有接口一样在锁内落 WAL，重启按序重放后，已开装未交车的单仍是 `open`，可直接调 complete 继续办理。
+
+### 快速 curl 示例
+
+```bash
+# 前置：建作坊、建并关闭周期（略，见 examples/water_reuse_demo.sh）
+curl -s -X POST localhost:8080/water/batches -d '{
+  "cycle_id":"cyc-1","batch_no":"W-001","grade":"ordinary","liters":1000}'
+curl -s -X POST localhost:8080/water/loading-slots -d '{
+  "point_id":"bay-1","shift":1,"batch_no":"W-001","cap_liters":600}'
+curl -s -X POST localhost:8080/water/commitments -d '{
+  "workshop":"A","grade":"ordinary","liters":600,"start_shift":1,"end_shift":3}'
+curl -s localhost:8080/water/dispatch                 # 逐单四量 + 剩余安排
+# 开装 500 -> 交车实提 480
+LID=$(curl -s -X POST localhost:8080/water/loadings -d '{
+  "commitment_id":"water-commitment-0001","point_id":"bay-1","max_liters":500}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["loading"]["id"])')
+curl -s -X POST localhost:8080/water/loadings/$LID/complete -d '{"actual_liters":480}'
+# 报损 200 后看 FIFO 结果；推进班次；重启后继续交在装车
+curl -s -X POST localhost:8080/water/batches/W-001/loss -d '{"liters":200}'
+curl -s -X POST localhost:8080/water/shifts/advance -d '{}'
+```
+
+`bash examples/water_reuse_demo.sh` 会自动起停带 WAL 的服务并演示：双作坊三承诺确认与安排、开装占用、推进拦截、480/200/100/120/200 各笔交车、报损后 C1 优先保供与 C2 短缺、300L 违规开装被 `loading_breaks_priority` 拦截并给出前后可兑现量、过班冻结 100L 到期欠交、高等级批顶替普通需求、补新批次不改写欠交、杀进程重启后在装单 `water-loading-0005` 仍可交车且回执重放不重复记账。
 
 ## 财务对账示例（curl）
 
